@@ -4,8 +4,7 @@ use crate::vt_mode::{
 };
 
 pub(crate) const ST: &[u8] = b"\x1b\\";
-/// UTF-8で書いたC1(U+0080〜U+009F)の1byte目
-pub(super) const C1_LEAD: u8 = 0xc2;
+pub(super) use crate::vt_mode::C1_LEAD;
 pub(super) const PASSTHROUGH_OPENER: &[u8] = b"\x1bPtmux;";
 
 /// 表示に要るDEC private mode
@@ -135,7 +134,10 @@ pub fn keep_allowed(input: &[u8], allow: Allow) -> Vec<u8> {
         };
         match seq {
             // 中に完結した問い合わせがありうるので、終わるまで送らない
-            Seq::Unfinished if is_passthrough(input, start) => break,
+            Seq::Unfinished if is_passthrough(input, start) => {
+                out.close_cut_off_sequence();
+                break;
+            }
             // 途中のC0は端末がその場で実行するので、sequenceが終わって残すと決まるまで送らない
             Seq::Unfinished => {
                 out.push(b);
@@ -321,18 +323,23 @@ fn esc(input: &[u8], start: usize, kind: u8, c1: bool, allow: Allow) -> Seq {
             let Some(&b) = input.get(j) else {
                 return Seq::Unfinished;
             };
+            let cut_off = |end| Seq::Done {
+                end,
+                controls: controls.clone(),
+                kept: None,
+            };
             match b {
                 0x20..=0x2f => intermediates.push(b),
                 0x30..=0x7e => break (b, j + 1),
-                ESC => return Seq::done(j, None),
-                CAN | SUB => return Seq::done(j + 1, None),
+                ESC => return cut_off(j),
+                CAN | SUB => return cut_off(j + 1),
                 0x7f => {}
                 0x00..=0x1f => {
                     if is_kept_c0(b) {
                         controls.push(b);
                     }
                 }
-                _ => return Seq::done(j, None),
+                _ => return cut_off(j),
             }
             j += 1;
         }
@@ -397,16 +404,27 @@ fn string(input: &[u8], start: usize, kind: u8, allow: Allow) -> Seq {
     Seq::done(end, kept)
 }
 
-/// 前半を送ってある文字列の続き`data`のうち、文字列が終わった後の位置。まだ終わっていなければNone
+/// 文字列の本文の途中から続く`data`を読む
 #[must_use]
-pub fn string_end(data: &[u8], osc: bool) -> Option<usize> {
+pub fn string_rest_scan(data: &[u8], osc: bool) -> RestScan {
     let mut input = Vec::with_capacity(data.len() + 2);
     input.extend_from_slice(b"\x1b]");
     input.extend_from_slice(data);
     match scan_string(&input, 0, osc) {
-        Scan::Ended { end, .. } | Scan::Cancelled { end } => Some(end - 2),
-        Scan::Unfinished => None,
+        Scan::Ended { end, .. } | Scan::Cancelled { end } => RestScan::Ended(end - 2),
+        Scan::Unfinished => RestScan::Open {
+            pending: data.last() == Some(&C1_LEAD),
+        },
     }
+}
+
+/// 文字列の途中から続く出力を読んだ結果
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestScan {
+    /// 文字列が終わった後の位置
+    Ended(usize),
+    /// まだ続いている。`pending`は末尾の1byteが次の出力と組になって終わりを作りうるか
+    Open { pending: bool },
 }
 
 enum Keep {
@@ -585,20 +603,21 @@ fn passthrough_end(input: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// passthroughの途中から続く`data`で、passthroughが終わった後の位置。終わっていなければ、末尾が重ねる前のESCか
-pub fn passthrough_rest_scan(data: &[u8]) -> Result<usize, bool> {
+/// passthroughの本文の途中から続く`data`を読む。`pending`は末尾が重ねる前のESCか
+#[must_use]
+pub fn passthrough_rest_scan(data: &[u8]) -> RestScan {
     let mut j = 0;
     while let Some(&b) = data.get(j) {
         match (b, data.get(j + 1)) {
             (ESC, Some(&ESC)) => j += 2,
-            (ESC, Some(&b'\\')) => return Ok(j + 2),
-            (ESC, Some(_)) => return Ok(j),
-            (ESC, None) => return Err(true),
-            (CAN | SUB, _) => return Ok(j + 1),
+            (ESC, Some(&b'\\')) => return RestScan::Ended(j + 2),
+            (ESC, Some(_)) => return RestScan::Ended(j),
+            (ESC, None) => return RestScan::Open { pending: true },
+            (CAN | SUB, _) => return RestScan::Ended(j + 1),
             _ => j += 1,
         }
     }
-    Err(false)
+    RestScan::Open { pending: false }
 }
 
 /// kitty graphics。問い合わせ(`a=q`)は空、他の命令は応答を返さない`q=2`を付けたもの。付いていればNone
@@ -750,13 +769,13 @@ fn sequence_kind(before: &[u8], p: usize) -> (Option<u8>, usize) {
     (before.get(k).copied(), k + 1)
 }
 
-/// `seq`の先頭から始まるsequenceの種類
+/// `seq`の先頭から始まるsequenceの種類と本文の始まり。UTF-8で書いたC1なら種類は対応する7bitの文字
 #[must_use]
-pub fn sequence_kind_of(seq: &[u8]) -> Option<u8> {
+pub fn sequence_kind_of(seq: &[u8]) -> (Option<u8>, usize) {
     if seq.is_empty() {
-        return None;
+        return (None, 0);
     }
-    sequence_kind(seq, 0).0
+    sequence_kind(seq, 0)
 }
 
 /// `before`の末尾で終わっていないescape sequence。続きを送るときに前半だけ届いている部分

@@ -86,13 +86,19 @@ fn a_dropped_string_followed_by_a_lone_escape_leaves_the_escape() {
 }
 
 #[test]
-fn string_end_is_the_position_after_the_terminator() {
-    assert_eq!(string_end(b"AAA\x07z", true), Some(4));
-    assert_eq!(string_end(b"AAA\x07z", false), None);
-    assert_eq!(string_end(b"AAA\x1b\\z", false), Some(5));
-    assert_eq!(string_end(b"AAA\x1b[1m", false), Some(3));
-    assert_eq!(string_end(b"AAA\x18z", false), Some(4));
-    assert_eq!(string_end(b"AAA", true), None);
+fn string_rest_scan_is_the_position_after_the_terminator() {
+    let open = RestScan::Open { pending: false };
+    assert_eq!(string_rest_scan(b"AAA\x07z", true), RestScan::Ended(4));
+    assert_eq!(string_rest_scan(b"AAA\x07z", false), open);
+    assert_eq!(string_rest_scan(b"AAA\x1b\\z", false), RestScan::Ended(5));
+    assert_eq!(string_rest_scan(b"AAA\x1b[1m", false), RestScan::Ended(3));
+    assert_eq!(string_rest_scan(b"AAA\x18z", false), RestScan::Ended(4));
+    assert_eq!(string_rest_scan(b"AAA", true), open);
+    assert_eq!(string_rest_scan(b"A\xc2\x9cz", false), RestScan::Ended(3));
+    assert_eq!(
+        string_rest_scan(b"AAA\xc2", false),
+        RestScan::Open { pending: true }
+    );
 }
 
 #[test]
@@ -587,12 +593,34 @@ fn a_tmux_passthrough_needs_its_opener_without_controls_inside() {
 
 #[test]
 fn passthrough_rest_scan_follows_doubled_escapes_across_calls() {
-    assert_eq!(passthrough_rest_scan(b"ab"), Err(false));
-    assert_eq!(passthrough_rest_scan(b"ab\x1b"), Err(true));
-    assert_eq!(passthrough_rest_scan(b"\x1b\x1b[6n"), Err(false));
-    assert_eq!(passthrough_rest_scan(b"a\x1b\\z"), Ok(3));
-    assert_eq!(passthrough_rest_scan(b"a\x1bz"), Ok(1));
-    assert_eq!(passthrough_rest_scan(b"a\x18z"), Ok(2));
+    let open = |pending| RestScan::Open { pending };
+    assert_eq!(passthrough_rest_scan(b"ab"), open(false));
+    assert_eq!(passthrough_rest_scan(b"ab\x1b"), open(true));
+    assert_eq!(passthrough_rest_scan(b"\x1b\x1b[6n"), open(false));
+    assert_eq!(passthrough_rest_scan(b"a\x1b\\z"), RestScan::Ended(3));
+    assert_eq!(passthrough_rest_scan(b"a\x1bz"), RestScan::Ended(1));
+    assert_eq!(passthrough_rest_scan(b"a\x18z"), RestScan::Ended(2));
+}
+
+#[test]
+fn the_kind_of_a_sequence_skips_controls_after_the_escape() {
+    assert_eq!(sequence_kind_of(b"\x1b\x00]52;"), (Some(b']'), 3));
+    assert_eq!(sequence_kind_of(b"\x1b\x08\x7fPq"), (Some(b'P'), 4));
+    assert_eq!(sequence_kind_of(b"\xc2\x9d0;"), (Some(b']'), 2));
+    assert_eq!(sequence_kind_of(b"\x1b"), (None, 2));
+}
+
+#[test]
+fn a_kept_string_before_a_held_back_passthrough_is_ended() {
+    assert_eq!(
+        others(b"\x1b]0;t\x1bPtmux;\x1b\x1b]52;c;aGk="),
+        b"\x1b]0;t\x1b\\"
+    );
+}
+
+#[test]
+fn controls_in_an_escape_cut_off_after_its_intermediates_still_run() {
+    assert_eq!(others(b"\x1b(\x08\x1b[1m"), b"\x08\x1b[1m");
 }
 
 #[test]

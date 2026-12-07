@@ -62,11 +62,12 @@ pub(super) fn size_answer(query: SizeQuery, cols: u16, rows: u16) -> Vec<u8> {
     format!("\x1b[{kind};{rows};{cols}t").into_bytes()
 }
 
-/// 途中のtmux passthroughの始まりを受け取ったclient
+/// 途中のtmux passthroughと、その始まりを受け取ったclient
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PinnedTarget {
     start: u64,
-    pid: u32,
+    /// 始まりを持つclientがいなければNone
+    pid: Option<u32>,
 }
 
 /// 問い合わせを受け取るclient。最後に入力したclient、いなければ最後にattachしたclient
@@ -107,23 +108,19 @@ pub(super) fn fan_out(
     let shared_raw = (!may_strip).then(|| Arc::new(chunk.to_vec()));
     // passthroughの始まりは問い合わせを受け取るclientにしか送っていないので、終わるまで同じclientに送る
     let open_passthrough = may_strip.then(|| out.passthrough_open_at(start)).flatten();
-    let pinned_pid = pinned
-        .filter(|p| Some(p.start) == open_passthrough)
-        .map(|p| p.pid);
-    // 固定したclientがいなくなったら、始まりを持たないほかのclientには代表として残りを送らない
-    let pinned_gone = pinned_pid.is_some_and(|pid| {
+    let pinned_now = pinned.filter(|p| Some(p.start) == open_passthrough);
+    let holder = pinned_now.and_then(|p| p.pid).filter(|pid| {
         clients
-            .get(&pid)
-            .is_none_or(|h| h.kicked.load(Ordering::Acquire))
+            .get(pid)
+            .is_some_and(|h| !h.kicked.load(Ordering::Acquire))
     });
-    let preferred = pinned_pid.unwrap_or(last_stdin);
     // RawLogはchunkより大きいので続きは取れる前提で、取れなければchunkだけで除く
-    let for_target = shared_raw.clone().unwrap_or_else(|| {
+    let raw_for_target = || {
         Arc::new(
             out.since_for_target(start)
                 .unwrap_or_else(|| StreamState::clean_for_target(chunk)),
         )
-    });
+    };
 
     // Full=slow client(kickedで切断、後始末はそのclientのthreadが行う)、Disconnected=attached_loop終了
     let mut failed: Vec<u32> = Vec::new();
@@ -146,26 +143,38 @@ pub(super) fn fan_out(
         }
     };
 
-    let target = loop {
-        if pinned_gone {
-            break None;
-        }
-        let Some(pid) = query_target(clients, preferred, &failed) else {
-            break None;
-        };
-        if send(pid, &clients[&pid], &for_target) {
-            break Some(pid);
-        }
-        failed.push(pid);
-    };
-    let open_at_end = may_strip.then(|| out.passthrough_open_at(end)).flatten();
-    *pinned = open_at_end.and_then(|start| {
-        if pinned_gone {
-            (*pinned).filter(|p| p.start == start)
+    let mut target = None;
+    // 途中のpassthroughの残りを生で受け取れるのは、始まりを持つclientだけ
+    if let Some(pid) = holder {
+        let data = shared_raw.clone().unwrap_or_else(raw_for_target);
+        if send(pid, &clients[&pid], &data) {
+            target = Some(pid);
         } else {
-            target.map(|pid| PinnedTarget { start, pid })
+            failed.push(pid);
         }
-    });
+    }
+    let headless = pinned_now.is_some() && target.is_none();
+    let for_target = if headless {
+        out.since_for_target_without_passthrough_head(start)
+            .map(Arc::new)
+    } else {
+        Some(shared_raw.clone().unwrap_or_else(raw_for_target))
+    };
+    if target.is_none()
+        && let Some(data) = for_target
+    {
+        target = loop {
+            let Some(pid) = query_target(clients, last_stdin, &failed) else {
+                break None;
+            };
+            if send(pid, &clients[&pid], &data) {
+                break Some(pid);
+            }
+            failed.push(pid);
+        };
+    }
+    let open_at_end = may_strip.then(|| out.passthrough_open_at(end)).flatten();
+    *pinned = open_at_end.map(|start| PinnedTarget { start, pid: target });
     let mut for_others: Option<Arc<Vec<u8>>> = None;
     for (pid, handle) in clients.iter() {
         if Some(*pid) == target || failed.contains(pid) {

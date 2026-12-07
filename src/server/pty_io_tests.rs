@@ -513,6 +513,53 @@ fn the_target_does_not_change_until_a_tmux_passthrough_ends() {
 }
 
 #[test]
+fn a_query_after_a_passthrough_whose_holder_left_reaches_a_new_target() {
+    let mut out = plain_output();
+    let mut c = clients(&[(10, 1), (20, 2)]);
+    deliver(&mut out, &mut c, b"\x1bPtmux;\x1b\x1b]0;t", 10);
+    c.map.remove(&10);
+    deliver(&mut out, &mut c, b"\x07\x1b\\z\x1b[6n", 20);
+    expect_chunk(&c.rx[&20], b"");
+    expect_chunk(&c.rx[&20], b"\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\z\x1b[6n");
+}
+
+#[test]
+fn a_new_passthrough_after_one_whose_holder_left_is_pinned_to_the_new_target() {
+    let mut out = plain_output();
+    let mut c = clients(&[(10, 1), (20, 2), (30, 3)]);
+    deliver(&mut out, &mut c, b"\x1bPtmux;\x1b\x1b]0;t", 10);
+    c.map.remove(&10);
+    deliver(&mut out, &mut c, b"\x07\x1b\\\x1bPtmux;\x1b\x1b]0;u", 20);
+    deliver(&mut out, &mut c, b"\x07\x1b\\", 30);
+    expect_chunk(&c.rx[&20], b"");
+    expect_chunk(
+        &c.rx[&20],
+        b"\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\\x1bPtmux;\x1b\x1b]0;u",
+    );
+    expect_chunk(&c.rx[&20], b"\x07\x1b\\");
+    expect_chunk(&c.rx[&30], b"");
+    expect_chunk(&c.rx[&30], b"\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\");
+    expect_chunk(&c.rx[&30], b"\x1bPtmux;\x1b\x1b]0;u\x07\x1b\\");
+}
+
+#[test]
+fn when_the_pinned_target_is_full_another_client_gets_the_passthrough_whole() {
+    let mut out = plain_output();
+    let mut c = clients(&[(10, 1), (20, 2)]);
+    deliver(&mut out, &mut c, b"\x1bPtmux;\x1b\x1b]0;t", 10);
+    recv_chunk(&c.rx[&20]);
+    for _ in 0..15 {
+        deliver(&mut out, &mut c, b"~", 10);
+        expect_chunk(&c.rx[&20], b"");
+    }
+    deliver(&mut out, &mut c, b"\x07\x1b\\z\x1b[6n", 10);
+    expect_chunk(
+        &c.rx[&20],
+        b"\x1bPtmux;\x1b\x1b]0;t~~~~~~~~~~~~~~~\x07\x1b\\z\x1b[6n",
+    );
+}
+
+#[test]
 fn when_the_pinned_target_leaves_the_rest_of_a_passthrough_goes_out_whole() {
     let mut out = plain_output();
     let mut c = clients(&[(10, 1), (20, 2)]);

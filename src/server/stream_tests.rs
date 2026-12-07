@@ -372,8 +372,12 @@ fn others_skip_a_tmux_passthrough_longer_than_the_lookback() {
     assert_eq!(s.since(offset), Some(b"z".to_vec()));
 }
 
+fn state_with_room() -> StreamState {
+    StreamState::new(History::new(100, 1 << 20), RawLog::new(1 << 20))
+}
+
 fn long_passthrough_state() -> StreamState {
-    let mut s = StreamState::new(History::new(100, 1 << 20), RawLog::new(1 << 20));
+    let mut s = state_with_room();
     let mut head = b"\x1bPtmux;\x1b\x1bPq".to_vec();
     head.extend(std::iter::repeat_n(b'#', 4_000));
     s.feed(&head);
@@ -427,6 +431,38 @@ fn others_skip_a_long_dropped_string_split_inside_a_character() {
         others_receive(&mut s, &[b"A\xc2", b"\xb0A", b"\x07z"]),
         b"\x18z"
     );
+}
+
+#[test]
+fn a_long_string_split_before_its_command_is_judged_by_the_whole_command() {
+    let mut s = state_with_room();
+    let mut chunk2 = b"2;c;".to_vec();
+    chunk2.extend(std::iter::repeat_n(b'A', 100_000));
+    others_receive(&mut s, &[b"x\x1b]5", &chunk2]);
+    assert_eq!(others_receive(&mut s, &[b"A\x07z"]), b"\x18z");
+}
+
+#[test]
+fn a_long_tmux_passthrough_split_inside_its_opener_is_still_skipped() {
+    let mut s = state_with_room();
+    let mut chunk2 = b"ux;\x1b\x1bPq".to_vec();
+    chunk2.extend(std::iter::repeat_n(b'#', 100_000));
+    let out = others_receive(&mut s, &[b"\x1bPtm", &chunk2]);
+    assert!(!out.contains(&b'#'));
+    assert!(s.passthrough_open_at(s.end()).is_some());
+    assert_eq!(others_receive(&mut s, &[b"\x1b\x1b\\\x1b\\z"]), b"z");
+}
+
+#[test]
+fn a_long_dropped_string_with_controls_after_its_escape_is_cancelled() {
+    let (mut s, _) = long_string_state(b"\x1b\x08]52;c;");
+    assert_eq!(others_receive(&mut s, &[b"A\x07z"]), b"\x18z");
+}
+
+#[test]
+fn a_long_string_ended_by_an_st_split_across_chunks_is_ended() {
+    let (mut s, _) = long_string_state(b"\x1b]777;notify;t;");
+    assert_eq!(others_receive(&mut s, &[b"A\xc2", b"\x9cz"]), b"\x18z");
 }
 
 #[test]

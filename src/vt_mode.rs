@@ -26,7 +26,7 @@ impl AltScreen {
 }
 
 /// 追跡するDEC private modeと既定値(番号昇順)
-const DEC_MODES: [(u16, bool); 21] = [
+const DEC_MODES: [(u16, bool); 22] = [
     (1, false),
     (5, false),
     (6, false),
@@ -34,6 +34,7 @@ const DEC_MODES: [(u16, bool); 21] = [
     (9, false),
     (12, false),
     (25, true),
+    (45, false),
     (69, false),
     (1000, false),
     (1001, false),
@@ -75,6 +76,8 @@ pub(crate) const ESC: u8 = 0x1b;
 pub(crate) const BEL: u8 = 0x07;
 pub(crate) const CAN: u8 = 0x18;
 pub(crate) const SUB: u8 = 0x1a;
+/// UTF-8で書いたC1(U+0080〜U+009F)の1byte目
+pub(crate) const C1_LEAD: u8 = 0xc2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -89,6 +92,12 @@ enum State {
     },
     /// 文字列中のESC。次が`\`ならST、それ以外なら文字列を打ち切って新しいESCとして扱う
     StrEsc {
+        osc: bool,
+    },
+    /// UTF-8で書いたC1かもしれない`0xc2`の後
+    C1Lead,
+    /// 文字列中の`0xc2`の後。C1なら文字列を終える
+    StrC1Lead {
         osc: bool,
     },
 }
@@ -373,21 +382,47 @@ impl ModeTracker {
 
     fn step(&mut self, b: u8, out: &mut Vec<HistoryOp>) {
         match self.state {
-            State::Ground | State::Overflowed => {
-                if b == ESC {
+            State::Ground | State::Overflowed => match b {
+                ESC => {
                     self.pending.push(b);
                     self.state = State::Escape;
-                } else {
+                }
+                C1_LEAD => {
+                    self.pending.push(b);
+                    self.state = State::C1Lead;
+                }
+                _ => {
                     self.at_home = false;
                     self.emit(out, &[b]);
                 }
-            }
+            },
+            State::C1Lead => self.step_c1(b, out),
+            State::StrC1Lead { osc } => match b {
+                0x9c => {
+                    self.pending.push(b);
+                    self.flush_pending(out);
+                    self.state = State::Ground;
+                }
+                0x80..=0x9f => {
+                    self.state = State::C1Lead;
+                    self.step_c1(b, out);
+                }
+                _ => {
+                    self.flush_pending(out);
+                    self.state = State::Str { osc };
+                    self.step(b, out);
+                }
+            },
             State::Escape => self.step_escape(b, out),
             State::Csi => self.step_csi(b, out),
             State::Str { osc } => match b {
                 ESC => {
                     self.pending.push(b);
                     self.state = State::StrEsc { osc };
+                }
+                C1_LEAD => {
+                    self.pending.push(b);
+                    self.state = State::StrC1Lead { osc };
                 }
                 BEL if osc => {
                     self.emit(out, &[b]);
@@ -408,6 +443,31 @@ impl ModeTracker {
                     self.state = State::Escape;
                     self.step_escape(b, out);
                 }
+            }
+        }
+    }
+
+    /// `0xc2`の後。端末はUTF-8で書いたC1を7bitの`ESC`+文字と同じに扱う
+    fn step_c1(&mut self, b: u8, out: &mut Vec<HistoryOp>) {
+        match b {
+            0x9b => {
+                self.pending.push(b);
+                self.state = State::Csi;
+            }
+            0x90 | 0x98 | 0x9d | 0x9e | 0x9f => {
+                self.pending.push(b);
+                self.flush_pending(out);
+                self.state = State::Str { osc: b == 0x9d };
+            }
+            0x80..=0x9f => {
+                self.pending.push(b);
+                self.flush_pending(out);
+                self.state = State::Ground;
+            }
+            _ => {
+                self.flush_pending(out);
+                self.state = State::Ground;
+                self.step(b, out);
             }
         }
     }

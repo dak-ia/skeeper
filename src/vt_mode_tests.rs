@@ -31,6 +31,44 @@ fn appended_per_chunk(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
 // ---- モード追跡 ----
 
 #[test]
+fn a_csi_written_as_a_utf8_c1_is_tracked() {
+    let t = tracker_after(&[b"\xc2\x9b?1000h"]);
+    assert!(t.dec_mode(1000));
+    let t = tracker_after(&[b"\xc2", b"\x9b?1000h"]);
+    assert!(t.dec_mode(1000));
+}
+
+#[test]
+fn a_utf8_c1_string_hides_its_contents_until_it_ends() {
+    let t = tracker_after(&[b"\xc2\x9d0;\x1b[?1000h"]);
+    assert!(t.dec_mode(1000));
+    let t = tracker_after(&[b"\xc2\x9d0;[?1000h\xc2\x9c"]);
+    assert!(!t.dec_mode(1000));
+    let t = tracker_after(&[b"\xc2\x9d0;t\xc2\x9b?1000h"]);
+    assert!(t.dec_mode(1000));
+}
+
+#[test]
+fn ordinary_characters_starting_with_0xc2_stay_in_the_history() {
+    assert_eq!(
+        appended_per_chunk(&[b"a\xc2", b"\xb0b"]).concat(),
+        "a°b".as_bytes()
+    );
+    let mut t = ModeTracker::new();
+    assert_eq!(
+        appended(&t.feed(b"\x1b]0;\xc2\xb0\x07x")),
+        "\x1b]0;°\x07x".as_bytes()
+    );
+}
+
+#[test]
+fn reverse_wraparound_is_tracked_and_reset_on_detach() {
+    let t = tracker_after(&[b"\x1b[?45h"]);
+    assert!(contains(&t.restore_sequence(), b"\x1b[?45h"));
+    assert!(contains(&t.reset_sequence(), b"\x1b[?45l"));
+}
+
+#[test]
 fn plain_text_leaves_all_modes_at_default() {
     let t = tracker_after(&[b"hello"]);
     assert_eq!(t.alt_screen(), None);

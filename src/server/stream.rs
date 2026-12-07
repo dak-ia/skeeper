@@ -3,8 +3,8 @@ use crate::vt_mode::{BEL, CAN, ESC, HistoryOp, ModeTracker, SUB};
 
 use super::history::{History, RawLog};
 use super::vt_filter::{
-    Allow, C1_LEAD, PASSTHROUGH_OPENER, ST, keep_allowed, may_change, open_sequence_tail,
-    passthrough_rest_scan, sequence_kind_of, string_end, strip_in_band_resize_enables,
+    Allow, C1_LEAD, PASSTHROUGH_OPENER, RestScan, ST, keep_allowed, may_change, open_sequence_tail,
+    passthrough_rest_scan, sequence_kind_of, string_rest_scan, strip_in_band_resize_enables,
     strip_server_answered,
 };
 
@@ -12,6 +12,8 @@ use super::vt_filter::{
 const OPEN_SEQUENCE_LOOKBACK: usize = 64 * 1024;
 /// 覚えておく文字列の数。chunkをまたぐ文字列はkittyの画像では毎chunk積まれるので、古い位置からの再接続にも足りる数にする
 const KEPT_STRINGS: usize = 256;
+/// 文字列の始まりから読み直して種類と送ってよいかを決め直す長さ。OSCの番号やiTerm2の画像の引数が収まる長さにする
+const DECIDE_WINDOW: u64 = 4096;
 
 /// PTY出力から作るサーバ側の状態。fanoutとattachの登録が同じロックの中で行われるよう1つにまとめる
 #[derive(Debug)]
@@ -36,8 +38,8 @@ struct LongString {
     kind: StringKind,
     /// 問い合わせを受け取らないclientに送ってよいものか
     keep: bool,
-    /// passthroughで、これまでの出力が重ねる前のESCで終わっているか
-    esc_pending: bool,
+    /// これまでの出力の末尾の1byteが、次の出力と組になって終わりを作りうるか
+    pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,26 +51,71 @@ enum StringKind {
     Passthrough,
 }
 
+impl StringKind {
+    fn scan_rest(self, data: &[u8]) -> RestScan {
+        match self {
+            Self::Osc => string_rest_scan(data, true),
+            Self::Other => string_rest_scan(data, false),
+            Self::Passthrough => passthrough_rest_scan(data),
+        }
+    }
+
+    /// 末尾に残ると次の出力と組になる1byte
+    fn pending_byte(self) -> u8 {
+        if self == Self::Passthrough {
+            ESC
+        } else {
+            C1_LEAD
+        }
+    }
+}
+
 impl LongString {
-    /// `chunk`の中で終わる位置(`chunk`の先頭から)。直前のESCで終わっていたなら-1にあたる位置を0とする
-    fn end_in(&mut self, chunk: &[u8]) -> Option<(usize, bool)> {
-        match self.kind {
-            StringKind::Osc => string_end(chunk, true).map(|e| (e, false)),
-            StringKind::Other => string_end(chunk, false).map(|e| (e, false)),
-            StringKind::Passthrough => {
-                let pending = self.esc_pending;
-                let mut data = Vec::with_capacity(chunk.len() + 1);
-                if pending {
-                    data.push(ESC);
-                }
-                data.extend_from_slice(chunk);
-                match passthrough_rest_scan(&data) {
-                    Ok(e) => Some((e, pending)),
-                    Err(p) => {
-                        self.esc_pending = p;
-                        None
-                    }
-                }
+    /// 始まりから`end`までの出力`seq`を読む。文字列でなければNone
+    fn read(start: u64, seq: &[u8], end: u64) -> Option<Self> {
+        let (kind_byte, body) = sequence_kind_of(seq);
+        let kind_byte =
+            kind_byte.filter(|k| matches!(k, b']' | b'P' | b'_' | b'^' | b'X' | b'k'))?;
+        let (kind, body) = if seq.starts_with(PASSTHROUGH_OPENER) {
+            (StringKind::Passthrough, PASSTHROUGH_OPENER.len())
+        } else if kind_byte == b']' {
+            (StringKind::Osc, body)
+        } else {
+            (StringKind::Other, body)
+        };
+        // ESCと種類の間のC0は文字列の外で実行されるので、文字列だけで判定する
+        let mut closed = vec![ESC, kind_byte];
+        closed.extend_from_slice(&seq[body.min(seq.len())..]);
+        closed.extend_from_slice(if kind == StringKind::Osc { b"\x07" } else { ST });
+        let keep = kind != StringKind::Passthrough
+            && !keep_allowed(&closed, Allow::DisplayAndInput { focus_on: true }).is_empty();
+        let mut s = Self {
+            start,
+            ended: None,
+            kind,
+            keep,
+            pending: false,
+        };
+        match kind.scan_rest(&seq[body.min(seq.len())..]) {
+            RestScan::Ended(e) => s.ended = Some((end, start + (body + e) as u64)),
+            RestScan::Open { pending } => s.pending = pending,
+        }
+        Some(s)
+    }
+
+    /// `chunk_start`から続く`chunk`の中で終わっていれば、文字列が終わった後の位置
+    fn end_in(&mut self, chunk: &[u8], chunk_start: u64) -> Option<u64> {
+        let carried = u64::from(self.pending);
+        let mut data = Vec::with_capacity(chunk.len() + 1);
+        if self.pending {
+            data.push(self.kind.pending_byte());
+        }
+        data.extend_from_slice(chunk);
+        match self.kind.scan_rest(&data) {
+            RestScan::Ended(e) => Some(chunk_start - carried + e as u64),
+            RestScan::Open { pending } => {
+                self.pending = pending;
+                None
             }
         }
     }
@@ -96,19 +143,27 @@ impl StreamState {
         }
     }
 
-    fn unended_string(&mut self) -> Option<&mut LongString> {
-        self.strings.last_mut().filter(|s| s.ended.is_none())
-    }
-
     fn update_strings(&mut self, chunk: &[u8]) {
         let end = self.raw.end();
         let chunk_start = end - chunk.len() as u64;
-        // 文字列の中身は外側のsequenceと区別がつかないので、続いている文字列の終わりはchunkを順に読んで探す
-        if let Some(s) = self.unended_string() {
-            let Some((e, esc_before)) = s.end_in(chunk) else {
+        if let Some(last) = self.strings.last_mut().filter(|s| s.ended.is_none()) {
+            let start = last.start;
+            if chunk_start - start < DECIDE_WINDOW {
+                // 種類や送ってよいかを決める部分がchunkの境目で切れていることがあるので、始まりから読み直す
+                if let Some(s) = self
+                    .raw
+                    .since(start)
+                    .and_then(|seq| LongString::read(start, &seq, end))
+                {
+                    *self.strings.last_mut().expect("checked above") = s;
+                }
+            } else if let Some(after) = last.end_in(chunk, chunk_start) {
+                // 中身は外側のsequenceと区別がつかないので、終わりは続きを順に読んで探す
+                last.ended = Some((end, after));
+            }
+            if self.strings.last().is_some_and(|s| s.ended.is_none()) {
                 return;
-            };
-            s.ended = Some((end, chunk_start + e as u64 - u64::from(esc_before)));
+            }
         }
         if !chunk.iter().any(|b| matches!(*b, ESC | C1_LEAD)) {
             return;
@@ -118,34 +173,14 @@ impl StreamState {
             // 1つのchunkが探す範囲より長くても、そのchunkで始まった文字列は見つける
             open = open_sequence_tail(chunk).to_vec();
         }
-        let kind = sequence_kind_of(&open);
         let start = end - open.len() as u64;
-        if !matches!(kind, Some(b']' | b'P' | b'_' | b'^' | b'X' | b'k'))
-            || self.strings.last().is_some_and(|s| s.start >= start)
-        {
+        if self.strings.last().is_some_and(|s| s.start >= start) {
             return;
         }
-        let (kind, esc_pending) = if open.starts_with(PASSTHROUGH_OPENER) {
-            let rest = &open[PASSTHROUGH_OPENER.len()..];
-            (
-                StringKind::Passthrough,
-                passthrough_rest_scan(rest) == Err(true),
-            )
-        } else if kind == Some(b']') {
-            (StringKind::Osc, false)
-        } else {
-            (StringKind::Other, false)
+        let Some(s) = LongString::read(start, &open, end) else {
+            return;
         };
-        let mut ended = open.clone();
-        ended.extend_from_slice(if kind == StringKind::Osc { b"\x07" } else { ST });
-        self.strings.push(LongString {
-            start,
-            ended: None,
-            kind,
-            keep: kind != StringKind::Passthrough
-                && !keep_allowed(&ended, Allow::DisplayAndInput { focus_on: true }).is_empty(),
-            esc_pending,
-        });
+        self.strings.push(s);
         if self.strings.len() > KEPT_STRINGS {
             self.strings.remove(0);
         }
@@ -243,6 +278,27 @@ impl StreamState {
         self.long_string_at(offset)
             .filter(|s| s.kind == StringKind::Passthrough)
             .map(|s| s.start)
+    }
+
+    /// 途中のpassthroughの始まりを持たないclientを代表にするときの続き。passthroughがまだ終わっていなければNone
+    pub(super) fn since_for_target_without_passthrough_head(&self, offset: u64) -> Option<Vec<u8>> {
+        let start = self.passthrough_open_at(offset)?;
+        let seq = self.raw.since(start)?;
+        let RestScan::Ended(e) = passthrough_rest_scan(&seq[PASSTHROUGH_OPENER.len()..]) else {
+            return None;
+        };
+        let after = PASSTHROUGH_OPENER.len() + e;
+        // 探す範囲より長いpassthroughは、問い合わせを受け取らないclientと同じく送らない
+        let mut out = if self
+            .open_sequence_before(offset)
+            .starts_with(PASSTHROUGH_OPENER)
+        {
+            self.clean_for_others(&seq[..after])
+        } else {
+            Vec::new()
+        };
+        out.extend(Self::clean_for_target(&seq[after..]));
+        Some(out)
     }
 
     /// 問い合わせを受け取るclient向けの続き。誰にも答えさせないものだけを除く

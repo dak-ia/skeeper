@@ -28,7 +28,7 @@ fn scrollback_is_replayed_on_new_client() -> Result<()> {
     // c1でエコーが返るのを待つ
     let mut c1_saw_echo = false;
     for _ in 0..30 {
-        if let Ok(ServerMsg::Stdout(bytes)) = ipc::read_server_msg(&mut c1)
+        if let Ok(ServerMsg::Output { data: bytes, .. }) = ipc::read_server_msg(&mut c1)
             && bytes.windows(16).any(|w| w == b"hello-scrollback")
         {
             c1_saw_echo = true;

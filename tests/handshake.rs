@@ -55,7 +55,7 @@ fn meta_shows_attached_after_handshake() -> Result<()> {
 #[test]
 fn multi_client_both_receive_pty_output() -> Result<()> {
     // 2 clientが同じセッションに接続し、shell (ここでは /bin/cat) にstdinを送ったら
-    // 両方の client が同じStdoutを受け取れることを確認
+    // 両方の client が同じ出力を受け取れることを確認
     let server = spawn_server("test-multi-recv", "/bin/cat")?;
 
     // 1 テストプロセスから 2 attach を模擬するため、client_pidは意図的にずらす
@@ -103,7 +103,7 @@ fn multi_client_both_receive_pty_output() -> Result<()> {
 
     let mut c1_saw = false;
     for _ in 0..40 {
-        if let Ok(ServerMsg::Stdout(bytes)) = ipc::read_server_msg(&mut c1)
+        if let Ok(ServerMsg::Output { data: bytes, .. }) = ipc::read_server_msg(&mut c1)
             && bytes.windows(10).any(|w| w == b"fanout-msg")
         {
             c1_saw = true;
@@ -114,7 +114,7 @@ fn multi_client_both_receive_pty_output() -> Result<()> {
 
     let mut c2_saw = false;
     for _ in 0..40 {
-        if let Ok(ServerMsg::Stdout(bytes)) = ipc::read_server_msg(&mut c2)
+        if let Ok(ServerMsg::Output { data: bytes, .. }) = ipc::read_server_msg(&mut c2)
             && bytes.windows(10).any(|w| w == b"fanout-msg")
         {
             c2_saw = true;
@@ -184,7 +184,7 @@ fn individual_detach_via_client_close() -> Result<()> {
     ipc::write_client_msg(&mut c2, &ClientMsg::Stdin(b"still-here\n".to_vec()))?;
     let mut c2_ok = false;
     for _ in 0..40 {
-        if let Ok(ServerMsg::Stdout(bytes)) = ipc::read_server_msg(&mut c2)
+        if let Ok(ServerMsg::Output { data: bytes, .. }) = ipc::read_server_msg(&mut c2)
             && bytes.windows(10).any(|w| w == b"still-here")
         {
             c2_ok = true;

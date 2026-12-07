@@ -11,6 +11,7 @@ pub mod session;
 pub mod term_guard;
 pub mod text;
 pub mod tui;
+pub mod vt_mode;
 
 #[cfg(test)]
 pub(crate) mod test_helpers;

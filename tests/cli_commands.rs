@@ -284,7 +284,7 @@ fn detach_via_cli_triggers_detach_ack() -> Result<()> {
     // /bin/catのechoを消費して以降のreadでDetachAckを取りこぼさないようにする
     for _ in 0..30 {
         match ipc::read_server_msg(&mut stream) {
-            Ok(ServerMsg::Stdout(bytes)) if bytes.windows(6).any(|w| w == b"warmup") => break,
+            Ok(ServerMsg::Output { data, .. }) if data.windows(6).any(|w| w == b"warmup") => break,
             Ok(_) => (),
             Err(_) => break,
         }
@@ -304,8 +304,8 @@ fn detach_via_cli_triggers_detach_ack() -> Result<()> {
         String::from_utf8_lossy(&output.stderr),
     );
 
-    // /bin/catはStdoutを自発的に出さないので最初のサーバメッセージがDetachAckのはず。
-    // 念のためStdoutが混ざる可能性はスキップして数回試す
+    // /bin/catは自発的に出力しないので最初のサーバメッセージがDetachAckのはず。
+    // 念のため出力が混ざる可能性はスキップして数回試す
     let mut got_ack = false;
     for _ in 0..30 {
         match ipc::read_server_msg(&mut stream) {
@@ -339,7 +339,6 @@ fn new_with_name_creates_session() -> Result<()> {
         .status()?;
     assert!(status.success(), "`skeeper new -d NAME` should succeed");
 
-    // -d完了時点でmetaが書かれているはずだが、fs反映の遅延を保険で許容してpollする
     let start = Instant::now();
     let meta = loop {
         let json_count = fs::read_dir(&base_dir).ok().map_or(0, |it| {
@@ -347,9 +346,8 @@ fn new_with_name_creates_session() -> Result<()> {
                 .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
                 .count()
         });
-        let metas = session::list_all_meta(&base_dir).unwrap_or_default();
         if json_count == 1
-            && let Some(m) = metas.into_iter().find(|m| m.name == "new-named")
+            && let Some(m) = common::find_started_meta(&base_dir, "new-named")
         {
             break m;
         }

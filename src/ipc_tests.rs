@@ -20,7 +20,61 @@ fn client_hello_roundtrip() {
         rows: 24,
         tty: Some("/dev/pts/1".to_string()),
         ssh_connection: Some("1.2.3.4 22 5.6.7.8 22".to_string()),
+        resume: None,
     });
+}
+
+#[test]
+fn client_hello_with_resume_roundtrip() {
+    roundtrip_client(&ClientMsg::Hello {
+        client_pid: 42,
+        cols: 80,
+        rows: 24,
+        tty: None,
+        ssh_connection: None,
+        resume: Some(ResumeFrom {
+            session_id: Uuid::from_u128(0x1),
+            offset: u64::MAX,
+        }),
+    });
+}
+
+#[test]
+fn server_replay_markers_roundtrip() {
+    roundtrip_server(&ServerMsg::ReplayStart { full: true });
+    roundtrip_server(&ServerMsg::ReplayStart { full: false });
+    roundtrip_server(&ServerMsg::ReplayEnd { offset: u64::MAX });
+}
+
+#[test]
+fn server_live_output_roundtrip() {
+    roundtrip_server(&ServerMsg::Output {
+        data: b"ab".to_vec(),
+        end: u64::MAX,
+    });
+}
+
+#[test]
+fn replay_chunk_fits_in_a_frame() {
+    let msg = ServerMsg::Stdout(vec![0xff; REPLAY_CHUNK_BYTES]);
+    let body = postcard::to_allocvec(&msg).unwrap();
+    assert!(body.len() <= MAX_FRAME_BYTES as usize);
+}
+
+#[test]
+fn replay_frames_split_data_into_chunks_of_at_most_one_mib() {
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 5)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let frames: Vec<&[u8]> = replay_frames(&data).collect();
+    assert_eq!(frames.len(), 4);
+    assert!(frames.iter().all(|f| f.len() <= REPLAY_CHUNK_BYTES));
+    assert_eq!(frames.concat(), data);
+}
+
+#[test]
+fn empty_replay_has_no_frames() {
+    assert_eq!(replay_frames(&[]).count(), 0);
 }
 
 #[test]

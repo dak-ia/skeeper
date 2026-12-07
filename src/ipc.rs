@@ -9,7 +9,23 @@ use uuid::Uuid;
 pub const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 
 /// clientとserverが話すプロトコルversion。互換性を壊す変更で+1する
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+/// attach時の再生を分けて送る単位。符号化の付加分があってもMAX_FRAME_BYTESに収まる大きさ
+pub const REPLAY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// 再生するbytesを`ServerMsg::Stdout`1つ分ずつに分ける
+pub fn replay_frames(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.chunks(REPLAY_CHUNK_BYTES)
+}
+
+/// 再接続時に「どこまで受け取ったか」を伝える
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeFrom {
+    pub session_id: Uuid,
+    /// 生のPTY出力の通算byte数
+    pub offset: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -23,6 +39,9 @@ pub enum ClientMsg {
         /// SSH経由時のSSH_CONNECTION env値。listで各attachのSSH由来を示すため
         #[serde(default)]
         ssh_connection: Option<String>,
+        /// 予期せず切れた後の再接続のときだけ付ける
+        #[serde(default)]
+        resume: Option<ResumeFrom>,
     },
     Resize {
         cols: u16,
@@ -38,6 +57,7 @@ pub enum ServerMsg {
         session_id: Uuid,
         name: String,
     },
+    /// 再生(ReplayStartからReplayEndまで)の出力
     Stdout(Vec<u8>),
     DetachAck,
     SessionEnded {
@@ -46,6 +66,19 @@ pub enum ServerMsg {
     /// 接続中clientに現接続を閉じてtarget_socket_pathへ繋ぎ直させる指示(session内`skeeper attach`用)
     SwitchTo {
         target_socket_path: PathBuf,
+    },
+    /// attach直後の再生の始まり。fullなら履歴全体、そうでなければ受信済み位置からの続き
+    ReplayStart {
+        full: bool,
+    },
+    /// 再生の終わり。以降のOutputは`offset`の続き
+    ReplayEnd {
+        offset: u64,
+    },
+    /// 再生の後に届くPTYの出力。問い合わせを除いて短くなることがあるので、`end`で生出力の位置を伝える
+    Output {
+        data: Vec<u8>,
+        end: u64,
     },
 }
 

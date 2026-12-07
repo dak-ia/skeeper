@@ -50,6 +50,7 @@ fn make_client_handle() -> (ClientHandle, Arc<AtomicBool>, mpsc::Receiver<Client
         cols: 80,
         rows: 24,
         should_detach: Arc::clone(&should_detach),
+        kicked: Arc::new(AtomicBool::new(false)),
         event_tx,
     };
     (handle, should_detach, event_rx)

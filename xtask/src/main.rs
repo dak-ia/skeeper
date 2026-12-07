@@ -113,6 +113,7 @@ fn render_manpage() -> Result<String> {
 
     // clap_mangen が自動生成しない章はここでroffを直書きする
     out.push_str(EXAMPLES_SECTION);
+    out.push_str(ENVIRONMENT_SECTION);
     out.push_str(FILES_SECTION);
     out.push_str(SEE_ALSO_SECTION);
 
@@ -161,6 +162,19 @@ Clean up orphan session files after a server crash:
 skeeper prune
 .EE
 "#;
+
+const ENVIRONMENT_SECTION: &str = r".SH ENVIRONMENT
+Read when the session server starts (\fBskeeper new\fR); changing them later does not affect existing sessions. Values other than a positive integer fall back to the default.
+.TP
+\fBSKEEPER_SCROLLBACK_LINES\fR
+Maximum number of output lines (counted by newline) kept per session and replayed into your terminal on attach. Default: 10000.
+.TP
+\fBSKEEPER_SCROLLBACK_BYTES\fR
+Upper bound in bytes for the same history, for output without newlines. Default: 67108864 (64 MiB).
+.TP
+\fBSKEEPER_ATTACH_BUFFER_LINES\fR
+Output buffered per attached client, in lines of about 100 bytes. A client that falls further behind is disconnected and reconnects automatically. Default: 10000.
+";
 
 const FILES_SECTION: &str = r#".SH FILES
 .TP

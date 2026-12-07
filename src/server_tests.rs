@@ -8,8 +8,26 @@ fn dummy_handle(cols: u16, rows: u16) -> ClientHandle {
         cols,
         rows,
         should_detach: Arc::new(AtomicBool::new(false)),
+        kicked: Arc::new(AtomicBool::new(false)),
         event_tx,
     }
+}
+
+#[test]
+fn raw_log_keeps_more_than_a_full_fanout_queue() {
+    for lines in [
+        DEFAULT_ATTACH_BUFFER_LINES,
+        10 * DEFAULT_ATTACH_BUFFER_LINES,
+    ] {
+        let slots = lines * APPROX_BYTES_PER_LINE / PTY_BUF_SIZE;
+        assert!(raw_log_bytes_for(slots) > slots * PTY_BUF_SIZE, "{slots}");
+        assert!(raw_log_bytes_for(slots) >= RAW_LOG_BYTES, "{slots}");
+    }
+}
+
+#[test]
+fn raw_log_size_does_not_overflow_for_huge_queues() {
+    assert_eq!(raw_log_bytes_for(usize::MAX), usize::MAX);
 }
 
 #[test]

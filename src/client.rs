@@ -8,11 +8,16 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use crossterm::terminal;
+use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::termios::{FlushArg, tcdrain, tcflush};
+use uuid::Uuid;
 
-use crate::ipc::{self, ClientMsg, ServerMsg};
-use crate::term_guard::TerminalGuard;
+use crate::ipc::{self, ClientMsg, ResumeFrom, ServerMsg};
+
+mod screen;
+
+use screen::Screen;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STDIN_BUF_SIZE: usize = 4096;
@@ -22,6 +27,7 @@ const STDIN_BUF_SIZE: usize = 4096;
 const MAX_REATTACH_ATTEMPTS: u8 = 5;
 /// 再接続の間隔。詰めすぎるとspin、開けすぎるとUXが崩れる
 const REATTACH_BACKOFF: Duration = Duration::from_millis(200);
+const INPUT_SETTLE: Duration = Duration::from_millis(50);
 
 /// 再接続の上限に達した際のerror。2箇所から呼ぶのでMAX_REATTACH_ATTEMPTSと文言のズレを防ぐため集約
 fn reconnect_exhausted_error() -> anyhow::Error {
@@ -75,12 +81,46 @@ fn install_sigterm_handler() -> Result<()> {
     Ok(())
 }
 
+/// attach中の手元の端末。代替画面には入らずraw modeだけにし、抜けるときにセッションが変えたモードを戻す
+struct AttachTerminal {
+    screen: Screen,
+}
+
+impl AttachTerminal {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("Failed to enter raw mode")?;
+        Ok(Self {
+            screen: Screen::new(),
+        })
+    }
+
+    fn write(bytes: &[u8]) -> io::Result<()> {
+        let mut out = io::stdout();
+        out.write_all(bytes)?;
+        out.flush()
+    }
+}
+
+impl Drop for AttachTerminal {
+    fn drop(&mut self) {
+        let _ = Self::write(&self.screen.exit());
+        let _ = tcdrain(io::stdout());
+        // 端末が復帰sequenceを処理し終えるまでに送ってきたマウス報告なども手元のshellに渡さない
+        thread::sleep(INPUT_SETTLE);
+        let _ = tcflush(io::stdin(), FlushArg::TCIFLUSH);
+        let _ = disable_raw_mode();
+    }
+}
+
 /// attach_onceの終了理由
 enum AttachOutcome {
     /// server側が明示的にsession終了/detachを通知した(SessionEnded / DetachAck)。retryしない
     Terminated,
     /// socketが予期せず閉じた(Full切断・server crash・network reset)。retry対象
-    UnexpectedClose,
+    UnexpectedClose {
+        /// この接続で再生が終わっていたか
+        replayed: bool,
+    },
     /// serverから別socketへの切り替え指示(SwitchTo)。次回iterationはそのpathで接続
     SwitchTo(PathBuf),
 }
@@ -89,13 +129,14 @@ pub fn attach(socket_path: &Path) -> Result<()> {
     install_sigwinch_handler()?;
     install_sigterm_handler()?;
 
-    // TerminalGuardはretry中もrawモード維持のためouter loopで持つが、
+    // AttachTerminalはretry中もrawモード維持のためouter loopで持つが、
     // 最初のconnect失敗を"socket path付きerr"で返せるように、
     // 初回接続成功が確認できてから初めてenterする(以降retry中はSomeのまま)
-    let mut term_guard: Option<TerminalGuard> = None;
+    let mut term: Option<AttachTerminal> = None;
     let mut current: PathBuf = socket_path.to_path_buf();
     let mut retry_budget: u8 = 0;
     let mut ever_connected = false;
+    let mut resume: Option<ResumeFrom> = None;
 
     // stdin threadはプロセス生存中1本だけ(reattach/session切替でも作り直さない)。
     // 書き込み先のUnixStreamはWriteSlotで差し替える
@@ -103,7 +144,7 @@ pub fn attach(socket_path: &Path) -> Result<()> {
     let stdin_thread_started = std::sync::Once::new();
 
     loop {
-        let stream = match connect_and_handshake(&current) {
+        let (stream, session_id) = match connect_and_handshake(&current, resume) {
             Ok(s) => {
                 ever_connected = true;
                 s
@@ -119,9 +160,10 @@ pub fn attach(socket_path: &Path) -> Result<()> {
                 continue;
             }
         };
-        if term_guard.is_none() {
-            term_guard = Some(TerminalGuard::enter()?);
+        if term.is_none() {
+            term = Some(AttachTerminal::enter()?);
         }
+        let term = term.as_mut().expect("entered above");
         let write_stream = Arc::new(Mutex::new(stream.try_clone()?));
         // 単一のstdin threadを初回に1回だけspawn。以降のiterationはslot swap経由で
         // 新しいwrite_streamに向く
@@ -131,9 +173,18 @@ pub fn attach(socket_path: &Path) -> Result<()> {
         });
         *write_slot.lock().unwrap() = Some(Arc::clone(&write_stream));
 
-        match run_attach_session(stream, &write_stream)? {
+        match run_attach_session(stream, &write_stream, &mut term.screen)? {
             AttachOutcome::Terminated => return Ok(()),
-            AttachOutcome::UnexpectedClose => {
+            AttachOutcome::UnexpectedClose { replayed } => {
+                // 続きから送ってもらえれば手元の画面に何も出さずに再開できる
+                resume = term
+                    .screen
+                    .offset()
+                    .map(|offset| ResumeFrom { session_id, offset });
+                // 上限は連続した失敗の回数なので、再生まで終わった接続の後は数え直す
+                if replayed {
+                    retry_budget = 0;
+                }
                 retry_budget += 1;
                 if retry_budget >= MAX_REATTACH_ATTEMPTS {
                     return Err(reconnect_exhausted_error());
@@ -142,14 +193,19 @@ pub fn attach(socket_path: &Path) -> Result<()> {
             }
             AttachOutcome::SwitchTo(next) => {
                 // 別sessionへ乗り換え。retry counterはリセット(以降のUnexpectedCloseは別sessionのもの)
+                AttachTerminal::write(&term.screen.switch_session())?;
                 current = next;
                 retry_budget = 0;
+                resume = None;
             }
         }
     }
 }
 
-fn connect_and_handshake(socket_path: &Path) -> Result<UnixStream> {
+fn connect_and_handshake(
+    socket_path: &Path,
+    resume: Option<ResumeFrom>,
+) -> Result<(UnixStream, Uuid)> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
             "Failed to connect to server socket {}",
@@ -172,12 +228,13 @@ fn connect_and_handshake(socket_path: &Path) -> Result<UnixStream> {
             rows,
             tty,
             ssh_connection,
+            resume,
         },
     )?;
 
     let response = ipc::read_server_msg(&mut stream)?;
     match response {
-        ServerMsg::HelloOk { .. } => Ok(stream),
+        ServerMsg::HelloOk { session_id, .. } => Ok((stream, session_id)),
         // 具体的なvariantはユーザーには意味不明なので隠す。versionズレの示唆だけ返す
         _ => bail!(
             "Server returned an unexpected message during handshake (client and server versions may differ)"
@@ -197,6 +254,7 @@ fn detect_client_tty() -> Option<String> {
 fn run_attach_session(
     stream: UnixStream,
     write_stream: &Arc<Mutex<UnixStream>>,
+    screen: &mut Screen,
 ) -> Result<AttachOutcome> {
     let mut server_read = stream;
 
@@ -218,7 +276,7 @@ fn run_attach_session(
         }
     });
 
-    let mut stdout = io::stdout();
+    let mut replayed = false;
     loop {
         if SIGWINCH_RECEIVED.swap(false, Ordering::AcqRel)
             && let Ok((c, r)) = terminal::size()
@@ -234,9 +292,21 @@ fn run_attach_session(
         }
 
         match srv_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(Ok(ServerMsg::ReplayStart { full })) => {
+                let rows = terminal::size().map_or(0, |(_, r)| r);
+                AttachTerminal::write(&screen.replay_start(full, rows))?;
+            }
             Ok(Ok(ServerMsg::Stdout(bytes))) => {
-                stdout.write_all(&bytes)?;
-                stdout.flush()?;
+                AttachTerminal::write(&bytes)?;
+                screen.record_output(&bytes);
+            }
+            Ok(Ok(ServerMsg::Output { data, end })) => {
+                AttachTerminal::write(&data)?;
+                screen.record_live(&data, end);
+            }
+            Ok(Ok(ServerMsg::ReplayEnd { offset })) => {
+                screen.replay_end(offset);
+                replayed = true;
             }
             Ok(Ok(ServerMsg::SessionEnded { .. } | ServerMsg::DetachAck)) => {
                 return Ok(AttachOutcome::Terminated);
@@ -244,14 +314,13 @@ fn run_attach_session(
             Ok(Ok(ServerMsg::SwitchTo { target_socket_path })) => {
                 return Ok(AttachOutcome::SwitchTo(target_socket_path));
             }
-            Ok(Ok(_)) | Err(RecvTimeoutError::Timeout) => {
-                // 予期しない応答は無視(ハンドシェイク後のHelloOk等)、
-                // タイムアウトは次のループでのSIGWINCH/SIGTERMチェック用
+            Ok(Ok(ServerMsg::HelloOk { .. })) | Err(RecvTimeoutError::Timeout) => {
+                // ハンドシェイク後のHelloOkは無視。タイムアウトは次のループでSIGWINCH/SIGTERMを見るため
             }
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                 // socketが予期せず閉じた(server queue full切断・server crash等)。
                 // outer loop側で再attachを試みる
-                return Ok(AttachOutcome::UnexpectedClose);
+                return Ok(AttachOutcome::UnexpectedClose { replayed });
             }
         }
     }

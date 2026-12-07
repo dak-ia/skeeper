@@ -49,6 +49,7 @@ fn make_client_handle() -> (ClientHandle, mpsc::Receiver<ClientEvent>) {
         cols: 80,
         rows: 24,
         should_detach: Arc::new(AtomicBool::new(false)),
+        kicked: Arc::new(AtomicBool::new(false)),
         event_tx,
     };
     (handle, event_rx)
@@ -111,7 +112,7 @@ fn attach_state_guard_disarm_keeps_active_client_and_meta_pid() {
             active_clients: &active_clients,
             meta: &meta_state,
             meta_path: &meta_path,
-            master: None,
+            sizer: None,
             armed: true,
         };
         guard.disarm();
@@ -140,7 +141,7 @@ fn attach_state_guard_drop_when_armed_clears_client_and_persists_meta() {
         active_clients: &active_clients,
         meta: &meta_state,
         meta_path: &meta_path,
-        master: None,
+        sizer: None,
         armed: true,
     });
 
@@ -178,7 +179,7 @@ fn attach_state_guard_drop_skips_when_attach_id_mismatched() {
         active_clients: &active_clients,
         meta: &meta_state,
         meta_path: &meta_path,
-        master: None,
+        sizer: None,
         armed: true,
     });
 
@@ -213,7 +214,7 @@ fn attach_state_guard_drop_only_removes_own_pid() {
         active_clients: &active_clients,
         meta: &meta_state,
         meta_path: &meta_path,
-        master: None,
+        sizer: None,
         armed: true,
     });
 

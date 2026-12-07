@@ -46,6 +46,22 @@ Every subcommand has a short alias: `n`(new) `a`(attach) `ls`(list) `d`(detach) 
 
 `skeeper list --detail`(短縮は`-d`)を使うと、attach中のclientのTTY・SSH origin・attach時刻まで一覧に表示されます。
 
+## 📜 Scrollback / 履歴
+
+skeeper does not take over your terminal's screen. On attach, the session's recent output is replayed into your terminal, so you scroll back with your terminal as usual. Output drawn by full-screen apps such as vim is not kept in the history; those apps are asked to redraw instead.
+
+skeeperは手元のターミナルの画面を乗っ取りません。attach時にセッションの直近の出力を手元のターミナルへ流し直すので、いつも通りターミナルのスクロールで遡れます。vimのような全画面アプリが描いた内容は履歴に残さず、代わりにアプリに描き直してもらいます。
+
+| variable | default | purpose | 用途 |
+| --- | --- | --- | --- |
+| `SKEEPER_SCROLLBACK_LINES` | `10000` | max lines kept per session (counted by newline) | 保持する行数(改行の数で数える) |
+| `SKEEPER_SCROLLBACK_BYTES` | `67108864` (64 MiB) | upper bound in bytes, for output without newlines | 改行のない出力に備えたbyte数の上限 |
+| `SKEEPER_ATTACH_BUFFER_LINES` | `10000` | output (in lines, about 100 bytes each) buffered per client; a client that falls further behind is disconnected and reconnects automatically | clientごとに溜めておける出力の量(1行100byte換算の行数)。これより遅れたclientはいったん切られ、自動で再接続する |
+
+These are read when the session is created (`skeeper new`). Values other than a positive integer fall back to the default.
+
+いずれもセッション作成時(`skeeper new`)に読み込まれます。正の整数以外を指定した場合は既定値になります。
+
 ## 📦 Installation / インストール
 
 ### Homebrew (macOS / Linux)

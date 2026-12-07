@@ -2,11 +2,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use portable_pty::{MasterPty, PtySize};
-
 use crate::session::{self, SessionMeta};
 
-use super::{ClientHandle, aggregate_min_size};
+use super::redraw::PtySizer;
+use super::{ClientHandle, reaggregate};
 
 /// runを抜けるときにソケット/メタファイルを掃除する。パニック時も動く。
 #[allow(clippy::struct_field_names)]
@@ -32,7 +31,7 @@ pub(super) struct AttachStateGuard<'a> {
     pub(super) active_clients: &'a Mutex<HashMap<u32, ClientHandle>>,
     pub(super) meta: &'a Mutex<SessionMeta>,
     pub(super) meta_path: &'a Path,
-    pub(super) master: Option<&'a Mutex<Box<dyn MasterPty + Send>>>,
+    pub(super) sizer: Option<&'a Mutex<PtySizer>>,
     pub(super) armed: bool,
 }
 
@@ -56,16 +55,9 @@ impl Drop for AttachStateGuard<'_> {
                 matches!(acl.get(&self.client_pid), Some(h) if h.attach_id == self.attach_id);
             if owned {
                 acl.remove(&self.client_pid);
-                // 残clientの min サイズでpty再集約。masterはOption(testでNone可)
-                if let Some(m) = self.master
-                    && let Some((c, r)) = aggregate_min_size(&acl)
-                {
-                    let _ = m.lock().unwrap().resize(PtySize {
-                        cols: c,
-                        rows: r,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                // 残clientのminサイズでpty再集約。sizerはOption(testでNone可)
+                if let Some(s) = self.sizer {
+                    reaggregate(&acl, s);
                 }
             }
             owned

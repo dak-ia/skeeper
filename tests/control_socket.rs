@@ -27,7 +27,7 @@ fn control_detach_sends_detach_ack() -> Result<()> {
     ipc::write_client_msg(&mut stream, &ClientMsg::Stdin(b"warmup\n".to_vec()))?;
     for _ in 0..30 {
         match ipc::read_server_msg(&mut stream) {
-            Ok(ServerMsg::Stdout(bytes)) if bytes.windows(6).any(|w| w == b"warmup") => break,
+            Ok(ServerMsg::Output { data, .. }) if data.windows(6).any(|w| w == b"warmup") => break,
             Ok(_) => (),
             Err(_) => break,
         }
@@ -38,8 +38,8 @@ fn control_detach_sends_detach_ack() -> Result<()> {
     ipc::write_control_msg(&mut ctl, &ControlMsg::RequestDetach)?;
     drop(ctl);
 
-    // DetachAckが届くはず (/bin/catは自発的にStdoutを出さないので、最初に来るサーバメッセージはDetachAck)
-    // 念のため数回ループでStdoutをskip
+    // DetachAckが届くはず (/bin/catは自発的に出力しないので、最初に来るサーバメッセージはDetachAck)
+    // 念のため数回ループで出力をskip
     let mut got_ack = false;
     for _ in 0..20 {
         match ipc::read_server_msg(&mut stream) {

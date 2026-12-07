@@ -50,13 +50,16 @@ fn client_detach_message_returns_detachack() -> Result<()> {
     // ClientMsg::Detachを送信し、server側でDetachAckが返ることを確認
     ipc::write_client_msg(&mut stream, &ClientMsg::Detach)?;
 
-    // Detach応答を待つ。ptyのstdoutが混ざる可能性があるのでStdoutはスキップしてDetachAckを探す
+    // Detach応答を待つ。ptyの出力が混ざる可能性があるので出力はスキップしてDetachAckを探す
     let start = Instant::now();
     loop {
         match ipc::read_server_msg(&mut stream)? {
             ServerMsg::DetachAck => break,
             ServerMsg::SessionEnded { .. } => bail!("unexpected SessionEnded before DetachAck"),
-            ServerMsg::Stdout(_) => {}
+            ServerMsg::Stdout(_)
+            | ServerMsg::Output { .. }
+            | ServerMsg::ReplayStart { .. }
+            | ServerMsg::ReplayEnd { .. } => {}
             other @ (ServerMsg::HelloOk { .. } | ServerMsg::SwitchTo { .. }) => {
                 bail!("unexpected message after handshake: {other:?}")
             }
@@ -116,7 +119,12 @@ fn session_ended_or_conn_reset_when_shell_exits() -> Result<()> {
         match ipc::read_server_msg(&mut stream) {
             Ok(ServerMsg::SessionEnded { .. }) => return Ok(()),
             Ok(ServerMsg::DetachAck) => bail!("unexpected DetachAck for exiting shell"),
-            Ok(ServerMsg::Stdout(_)) => {}
+            Ok(
+                ServerMsg::Stdout(_)
+                | ServerMsg::Output { .. }
+                | ServerMsg::ReplayStart { .. }
+                | ServerMsg::ReplayEnd { .. },
+            ) => {}
             Ok(other @ (ServerMsg::HelloOk { .. } | ServerMsg::SwitchTo { .. })) => {
                 bail!("unexpected message: {other:?}")
             }

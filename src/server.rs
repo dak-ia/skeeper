@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -30,15 +30,41 @@ pub struct ServerRunArgs {
 mod attach;
 mod control;
 mod guards;
+mod history;
 mod pty_io;
+mod redraw;
 mod signals;
+mod stream;
 mod vt_filter;
 
 use attach::handle_client;
 use control::control_listener_loop;
 use guards::SessionFileGuard;
-use pty_io::pty_reader_loop;
+use history::{RAW_LOG_BYTES, RawLog, history_from_env};
+use pty_io::{PtyReader, pty_reader_loop, size_answer};
+use redraw::{PtySizer, RedrawEvent, Sizer, redraw_loop};
 use signals::install_termination_handlers;
+use stream::{SizeQuery, StreamState};
+
+/// clientが1つもattachしていないときのPTYサイズ(cols, rows)
+const INITIAL_PTY_SIZE: (u16, u16) = (80, 24);
+
+/// 接続ごとのthreadに渡すセッション共通の状態
+struct SessionShared {
+    sizer: Sizer,
+    writer: Mutex<Box<dyn Write + Send>>,
+    active_clients: Arc<Mutex<HashMap<u32, ClientHandle>>>,
+    output: Output,
+    redraw_tx: mpsc::Sender<RedrawEvent>,
+    meta: Mutex<SessionMeta>,
+    meta_path: PathBuf,
+    child_exited: Arc<AtomicBool>,
+    child_status: Arc<Mutex<Option<i32>>>,
+    foreground: Foreground,
+}
+
+/// 今PTYの前面にいるプロセスグループを返す。分からなければNone
+pub(super) type Foreground = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
 
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const PTY_BUF_SIZE: usize = 4096;
@@ -46,8 +72,6 @@ pub(super) const PTY_BUF_SIZE: usize = 4096;
 pub(super) const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// handshake中に応答しないクライアントを切るため
 pub(super) const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// スクロールバックとして保持するpty出力のバイト数上限(≒数画面ぶん)
-pub(super) const SCROLLBACK_MAX_BYTES: usize = 128 * 1024;
 
 /// fanout queueの目安行数(SKEEPER_ATTACH_BUFFER_LINESで上書き可、100byte/行換算をPTY_BUF_SIZEメッセージ数に丸める)
 pub(super) const DEFAULT_ATTACH_BUFFER_LINES: usize = 10000;
@@ -55,22 +79,29 @@ const APPROX_BYTES_PER_LINE: usize = 100;
 
 /// SKEEPER_ATTACH_BUFFER_LINESからper-client sync_channelのslot数を算出(invalidはdefault、最低1)
 pub(super) fn attach_buffer_capacity() -> usize {
-    let lines = std::env::var("SKEEPER_ATTACH_BUFFER_LINES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_ATTACH_BUFFER_LINES);
-    (lines * APPROX_BYTES_PER_LINE / PTY_BUF_SIZE).max(1)
+    let lines = history::parse_limit(
+        std::env::var("SKEEPER_ATTACH_BUFFER_LINES").ok().as_deref(),
+        DEFAULT_ATTACH_BUFFER_LINES,
+    );
+    (lines.saturating_mul(APPROX_BYTES_PER_LINE) / PTY_BUF_SIZE).max(1)
 }
 
-/// リングバッファ形式のスクロールバック。pty出力を捕えて、attach時に再生する
-pub(super) type Scrollback = Arc<Mutex<VecDeque<u8>>>;
+fn raw_log_bytes() -> usize {
+    raw_log_bytes_for(attach_buffer_capacity())
+}
+
+/// queueあふれで切られたclientが続きから再接続できるよう、queueに積める量より多く生出力を残す
+fn raw_log_bytes_for(queue_slots: usize) -> usize {
+    RAW_LOG_BYTES.max(queue_slots.saturating_mul(PTY_BUF_SIZE).saturating_mul(2))
+}
+
+/// pty出力から作る状態(モード・履歴・生出力)。pty_readerとattachが共有する
+type Output = Arc<Mutex<StreamState>>;
 
 /// SIGTERM/SIGINTを受けたときに立てるフラグ。メインループが検知して掃除経路へ入る
 pub(super) static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// 直近stdinを送ったclientのpid。control socket経由のRequestDetachで対象を決めるために使う。
-/// 0は「まだ誰もstdin送っていない」を意味する。single-session server前提のstatic
+/// 直近stdinを送ったclientのpid(0は未入力)。detach・切替の対象と、問い合わせを受け取るclientを決める
 pub(super) static LAST_STDIN_CLIENT: AtomicU32 = AtomicU32::new(0);
 
 /// 各attachを一意に識別するcounter。同一pidが再attachしてきた際、古い側の後片付けが
@@ -82,8 +113,8 @@ pub(super) static ATTACH_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(super) enum ClientEvent {
     /// clientから届いたメッセージ(またはread失敗)
     ClientMsg(io::Result<crate::ipc::ClientMsg>),
-    /// pty_reader_loopが読み取ったptyのchunk。Arcで包んで全client向けに共有する
-    PtyChunk(Arc<Vec<u8>>),
+    /// pty_reader_loopが読み取ったptyのchunk。`end`はこのchunkまでの生出力の位置
+    PtyChunk { data: Arc<Vec<u8>>, end: u64 },
     /// control listenerが受けた `SwitchClient` を、対象clientのattached_loopに配送する。
     /// attached_loopがServerMsg::SwitchToを流して自身のloopを閉じる
     SwitchToRequested(PathBuf),
@@ -99,8 +130,23 @@ pub(super) struct ClientHandle {
     pub(super) cols: u16,
     pub(super) rows: u16,
     pub(super) should_detach: Arc<AtomicBool>,
+    /// fanout queueがあふれた。DetachAckを送らずに切り、clientに再接続させる
+    pub(super) kicked: Arc<AtomicBool>,
     /// 停滞client検出のためboundedにする。fullでのtry_send失敗を「slow client」と扱い切断経路へ
     pub(super) event_tx: mpsc::SyncSender<ClientEvent>,
+}
+
+/// 全clientの最小サイズをPTYの基準サイズにし、変更前後の基準サイズを返す。0 clientなら最後のサイズを保つ
+fn reaggregate(
+    acl: &HashMap<u32, ClientHandle>,
+    sizer: &Mutex<PtySizer>,
+) -> ((u16, u16), (u16, u16)) {
+    let mut s = sizer.lock().unwrap();
+    let before = s.base();
+    if let Some((c, r)) = aggregate_min_size(acl) {
+        s.set_base(c, r);
+    }
+    (before, s.base())
 }
 
 /// active_clients全体の最小(cols, rows)を求める。0 clientならNone
@@ -176,8 +222,8 @@ pub fn run(args: ServerRunArgs) -> Result<()> {
     let pty_system = native_pty_system();
     let pty_pair = pty_system
         .openpty(PtySize {
-            cols: 80,
-            rows: 24,
+            cols: INITIAL_PTY_SIZE.0,
+            rows: INITIAL_PTY_SIZE.1,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -223,33 +269,78 @@ pub fn run(args: ServerRunArgs) -> Result<()> {
         .take_writer()
         .map_err(|e| anyhow!("Failed to take pty writer: {e}"))?;
     let master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pty_pair.master));
+    let foreground: Foreground = {
+        let master = Arc::clone(&master);
+        Arc::new(move || master.lock().unwrap().process_group_leader())
+    };
+    let sizer: Sizer = Arc::new(Mutex::new(PtySizer::new(
+        master,
+        INITIAL_PTY_SIZE.0,
+        INITIAL_PTY_SIZE.1,
+    )));
+    let (redraw_tx, redraw_rx) = mpsc::channel::<RedrawEvent>();
+    {
+        let sizer = Arc::clone(&sizer);
+        thread::spawn(move || redraw_loop(redraw_rx, sizer));
+    }
 
-    let active_clients: Arc<Mutex<HashMap<u32, ClientHandle>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    // metaはcontrol_listener_loop(別スレッド)からもrename処理で書き換えるためArc
-    let meta: Arc<Mutex<SessionMeta>> = Arc::new(Mutex::new(meta_initial));
-    let child_exited = Arc::new(AtomicBool::new(false));
-    let child_status: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
-    let scrollback: Scrollback =
-        Arc::new(Mutex::new(VecDeque::with_capacity(SCROLLBACK_MAX_BYTES)));
-    // writerも複数client threadから同時書き込みされるためArc<Mutex<>>で共有する
-    let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(master_writer));
+    let shared = Arc::new(SessionShared {
+        sizer,
+        writer: Mutex::new(master_writer),
+        active_clients: Arc::new(Mutex::new(HashMap::new())),
+        output: Arc::new(Mutex::new(StreamState::new(
+            history_from_env(),
+            RawLog::new(raw_log_bytes()),
+        ))),
+        redraw_tx,
+        meta: Mutex::new(meta_initial),
+        meta_path: meta_path.clone(),
+        child_exited: Arc::new(AtomicBool::new(false)),
+        child_status: Arc::new(Mutex::new(None)),
+        foreground,
+    });
+    let child_exited = Arc::clone(&shared.child_exited);
+    let child_status = Arc::clone(&shared.child_status);
 
     // 制御ソケットの受付スレッド(active_clients/meta/meta_pathを共有)
     {
-        let active_clients = Arc::clone(&active_clients);
-        let meta = Arc::clone(&meta);
-        let meta_path_owned = meta_path.clone();
+        let shared = Arc::clone(&shared);
         thread::spawn(move || {
-            control_listener_loop(&ctl_listener, &active_clients, &meta, &meta_path_owned);
+            control_listener_loop(
+                &ctl_listener,
+                &shared.active_clients,
+                &shared.meta,
+                &shared.meta_path,
+            );
         });
     }
 
     // 常時実行のバックグラウンドスレッド: ptyのstdoutを読んで、接続中の全クライアントへfanout
     {
-        let active_clients = Arc::clone(&active_clients);
-        let scrollback = Arc::clone(&scrollback);
-        thread::spawn(move || pty_reader_loop(master_reader, active_clients, scrollback));
+        // PTYへの書き込みは入力が詰まるとブロックするので、出力を読むthreadとは分ける
+        let (answer_tx, answer_rx) = mpsc::channel::<SizeQuery>();
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                for query in answer_rx {
+                    let (cols, rows) = shared.sizer.lock().unwrap().current();
+                    let mut w = shared.writer.lock().unwrap();
+                    let _ = w.write_all(&size_answer(query, cols, rows));
+                    let _ = w.flush();
+                }
+            });
+        }
+        let ctx = PtyReader {
+            active_clients: Arc::clone(&shared.active_clients),
+            output: Arc::clone(&shared.output),
+            redraw_tx: shared.redraw_tx.clone(),
+            last_stdin: &LAST_STDIN_CLIENT,
+            answer_size: Box::new(move |query| {
+                let _ = answer_tx.send(query);
+            }),
+            foreground: Arc::clone(&shared.foreground),
+        };
+        thread::spawn(move || pty_reader_loop(master_reader, ctx));
     }
 
     // 常時実行のバックグラウンドスレッド: 子プロセス終了を監視してexit codeを保存
@@ -274,29 +365,10 @@ pub fn run(args: ServerRunArgs) -> Result<()> {
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let master = Arc::clone(&master);
-                let writer = Arc::clone(&writer);
-                let active_clients = Arc::clone(&active_clients);
-                let scrollback = Arc::clone(&scrollback);
-                let meta = Arc::clone(&meta);
-                let meta_path = meta_path.clone();
-                let child_exited = Arc::clone(&child_exited);
-                let child_status = Arc::clone(&child_status);
-                thread::spawn(move || {
-                    match handle_client(
-                        stream,
-                        &master,
-                        &writer,
-                        &active_clients,
-                        &scrollback,
-                        &meta,
-                        &meta_path,
-                        &child_exited,
-                        &child_status,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => eprintln!("client handling error: {e:#}"),
-                    }
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || match handle_client(stream, &shared) {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("client handling error: {e:#}"),
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

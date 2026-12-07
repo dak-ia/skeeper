@@ -19,8 +19,9 @@ use skeeper::ipc::{self, ClientMsg, ServerMsg};
 use skeeper::paths;
 use skeeper::session;
 
-pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
-pub const READ_TIMEOUT: Duration = Duration::from_secs(3);
+// どれも届くまでの上限で、通るテストは待たない。CIのdebugビルドは遅いので長めにとる
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// macOSのdefault(`/var/folders/...`)はUnixListener::bindのsockaddr_un(104バイト)を超えることがあるので、常に短いbaseに寄せる

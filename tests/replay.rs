@@ -15,7 +15,7 @@ use common::{
     spawn_server_with_env, test_tempdir, wait_for_file, write_script,
 };
 
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = Duration::from_secs(10);
 
 /// 1ずつ増える数を1行ずつ出し続けるアプリ
 const COUNTER_APP: &str = r"i=0

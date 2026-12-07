@@ -312,6 +312,8 @@ done
         "two\r\nQtwo\r\n",
         "切断中の出力が欠けも重複もなく、問い合わせだけ除かれて届く"
     );
+    // 再接続による再描画のSIGWINCHがアプリのreadと重なると、macOSのshでは入力が欠ける
+    b.collect_for(Duration::from_millis(1500));
 
     // 問い合わせを受け取っていたaがdetachすると、残ったbが受け取る
     a.send(&ClientMsg::Stdin(b"late\n".to_vec()))?;

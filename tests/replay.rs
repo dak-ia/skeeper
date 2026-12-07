@@ -403,7 +403,8 @@ fn resume_during_continuous_output_has_no_gap_or_duplicate() -> Result<()> {
     let mut data = c1.read_replay()?.data;
     data.extend(c1.collect_for(Duration::from_millis(300)));
     let resume = c1.resume_from();
-    c1.stream.shutdown(Shutdown::Both)?;
+    // サーバがqueueのあふれで先に切っていると、macOSではENOTCONNになる
+    let _ = c1.stream.shutdown(Shutdown::Both);
     sleep(Duration::from_millis(200));
 
     let mut c2 = TestClient::connect(&server.socket_path(), 20_051, (80, 24), resume)?;

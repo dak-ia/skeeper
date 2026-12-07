@@ -42,6 +42,10 @@ pub struct ServerGuard {
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        // pid 0へのkillはプロセスグループ全体(テスト自身とcargo)に届いてしまう
+        if self.server_pid.as_raw() <= 0 {
+            return;
+        }
         let _ = signal::kill(self.server_pid, Signal::SIGTERM);
         // 最大1.5秒待って自然終了しなければSIGKILL
         for _ in 0..30 {
@@ -94,6 +98,10 @@ pub struct SessionHandle {
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
+        // pid 0へのkillはプロセスグループ全体(テスト自身とcargo)に届いてしまう
+        if self.server_pid.as_raw() <= 0 {
+            return;
+        }
         let _ = signal::kill(self.server_pid, Signal::SIGTERM);
         for _ in 0..30 {
             if !pid_alive(self.server_pid) {
@@ -144,9 +152,7 @@ pub fn spawn_server_in(runtime_dir: &Path, name: &str, shell: &str) -> Result<Se
     let base_dir = runtime_dir.join("skeeper");
     let start = Instant::now();
     let handle = loop {
-        if let Ok(metas) = session::list_all_meta(&base_dir)
-            && let Some(m) = metas.into_iter().find(|m| m.name == name)
-        {
+        if let Some(m) = find_started_meta(&base_dir, name) {
             #[allow(clippy::cast_possible_wrap)] // pidは常にpositive i32範囲
             let pid = Pid::from_raw(m.server_pid as i32);
             break SessionHandle {
@@ -173,6 +179,14 @@ pub fn spawn_server_in(runtime_dir: &Path, name: &str, shell: &str) -> Result<Se
     bail!("server did not create socket within {READY_TIMEOUT:?}")
 }
 
+/// `new -d`がserver_pid=0で書く予約metaを除いた、起動済みサーバのmeta
+pub fn find_started_meta(base_dir: &Path, name: &str) -> Option<session::SessionMeta> {
+    session::list_all_meta(base_dir)
+        .ok()?
+        .into_iter()
+        .find(|m| m.name == name && m.server_pid != 0)
+}
+
 /// テスト用のサーバをspawn。TempDirをXDG_RUNTIME_DIRとして渡し、他テストと隔離する。
 /// `skeeper new -d`を呼ぶとforkで裏にdaemonが立ち上がる。実行プロセス自体は
 /// "Session created: {name}"を出して即終了するので、waitで回収してからmetaを読む
@@ -193,12 +207,9 @@ pub fn spawn_server(name: &str, shell: &str) -> Result<ServerGuard> {
     }
 
     let base_dir = runtime_dir.join("skeeper");
-    // 指定nameのメタが現れるまで待つ(-d完了時点で書き込み済のはずだが、fs反映の遅延を保険で許容)
     let start = Instant::now();
     let (id, server_pid) = loop {
-        if let Ok(metas) = session::list_all_meta(&base_dir)
-            && let Some(m) = metas.into_iter().find(|m| m.name == name)
-        {
+        if let Some(m) = find_started_meta(&base_dir, name) {
             #[allow(clippy::cast_possible_wrap)] // pidは常にpositive i32範囲
             break (m.id, Pid::from_raw(m.server_pid as i32));
         }

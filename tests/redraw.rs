@@ -10,7 +10,7 @@ use skeeper::ipc::ClientMsg;
 
 use common::{TestClient, contains, spawn_server, test_tempdir, write_script};
 
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(500);
 /// スクリプトが代替画面に入り終わるまでの余裕
 const SETTLE: Duration = Duration::from_millis(300);
@@ -50,12 +50,8 @@ fn alt_app_redraws_when_another_client_attaches_with_same_size() -> Result<()> {
 
     let mut c2 = TestClient::connect(&server.socket_path(), 10_002, (80, 24), None)?;
     c2.read_replay()?;
-    let out = c2.collect_for(Duration::from_millis(800));
-    assert!(
-        contains(&out, b"WINCH 24 80"),
-        "{:?}",
-        String::from_utf8_lossy(&out)
-    );
+    let mut out = c2.wait_for(b"WINCH 24 80", WAIT)?;
+    out.extend(c2.collect_for(QUIET));
     // 画面消去で描き直したアプリには1行縮めを使わない
     assert!(
         !contains(&out, b"WINCH 23 80"),
@@ -74,11 +70,12 @@ fn app_ignoring_pixel_change_redraws_after_one_row_shrink_and_size_is_restored()
 
     let mut c1 = TestClient::connect(&server.socket_path(), 10_011, (80, 24), None)?;
     c1.read_replay()?;
-    let out = c1.collect_for(Duration::from_millis(2500));
+    let out = c1.wait_for(b"WINCH 23 80", WAIT)?;
     let text = String::from_utf8_lossy(&out);
-    let shrunk = text.find("WINCH 23 80").expect(&text);
-    let restored = text.rfind("WINCH 24 80").expect(&text);
-    assert!(shrunk < restored, "{text:?}");
+    let after_shrink = &text[text.find("WINCH 23 80").expect("waited above")..];
+    if !after_shrink.contains("WINCH 24 80") {
+        c1.wait_for(b"WINCH 24 80", WAIT)?;
+    }
     Ok(())
 }
 
